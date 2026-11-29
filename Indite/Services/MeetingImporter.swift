@@ -196,6 +196,7 @@ final class MeetingImporter {
             context.saveOrLog()
             Self.log.notice("Transcribed a meeting again: \(meeting.utterances.count, privacy: .public) utterances")
         } catch {
+            Self.log.error("Could not transcribe a meeting again: \(error, privacy: .public)")
             lastError = "The meeting could not be transcribed again: \(error.localizedDescription)"
         }
     }
@@ -233,8 +234,11 @@ final class MeetingImporter {
             }
         }
 
-        while true {
-            try source.read(into: buffer, frameCount: chunk)
+        // Read only what is left: a read at the end throws end-of-file (-39) rather
+        // than returning nothing.
+        while source.framePosition < source.length {
+            let remaining = AVAudioFrameCount(source.length - source.framePosition)
+            try source.read(into: buffer, frameCount: min(chunk, remaining))
             let frames = Int(buffer.frameLength)
             guard frames > 0, let channels = buffer.floatChannelData else { break }
             canceller.process(microphone: channels[0], call: channels[1], count: frames)
