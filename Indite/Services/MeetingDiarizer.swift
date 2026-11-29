@@ -133,9 +133,15 @@ actor MeetingDiarizer {
         // 19.3%; a 28-minute two-person meeting 63 of 65 lines right against 59, with
         // none left unattributed; at half the speed, about 10 s for 30 minutes. The
         // cost seen was one phantom speaker holding 2 s of that meeting.
+        //
+        // Clusters cut at 0.8 rather than pyannote's 0.6. On a 95-minute call the host
+        // came out as two speakers whose voiceprints were 0.50 apart; different people
+        // were 1.25 to 1.45 apart on that call and on three other meetings, none of which
+        // changed at 0.8.
         var config = OfflineDiarizerConfig.default
         config.segmentation.stepRatio = 0.1
         config.embedding.minSegmentDurationSeconds = 0
+        config.clustering.threshold = 0.8
         let manager = OfflineDiarizerManager(config: config)
         manager.initialize(models: models)
         pipeline = Pipeline(manager: manager)
@@ -185,7 +191,9 @@ actor MeetingDiarizer {
             Log.diarization.notice("Found no speech in \(Int(self.receivedSeconds), privacy: .public)s")
             return []
         }
-        let turns = Self.turns(from: result)
+        let turns = Self.withoutQuietSpeakers(Self.turns(from: result)) { turn in
+            Self.level(of: turn, in: recordingURL)
+        }
         Log.diarization.notice("""
             Separated \(Int(self.receivedSeconds), privacy: .public)s into \
             \(Set(turns.map(\.speakerId)).count, privacy: .public) speakers in \
@@ -200,7 +208,9 @@ actor MeetingDiarizer {
         // Empty when the file held nothing that could be read, which is not silence.
         guard !samples.isEmpty else { throw SeparationError.noAudio }
         do {
-            return Self.turns(from: try await pipeline.manager.process(audio: samples))
+            return Self.withoutQuietSpeakers(Self.turns(from: try await pipeline.manager.process(audio: samples))) { turn in
+                Self.level(of: turn, in: samples)
+            }
         } catch OfflineDiarizationError.noSpeechDetected {
             return []
         }
@@ -235,6 +245,55 @@ actor MeetingDiarizer {
             case .notWritten: "Its audio could not be written to disk."
             }
         }
+    }
+
+    /// How far below the loudest speaker on a track a speaker may be and still be a
+    /// person, in decibels.
+    ///
+    /// With a call's echo taken out of the microphone, what is left of it is a murmur
+    /// the diarizer still counts as a voice: on a 95-minute call, 1,011 turns 27 dB
+    /// below the person at the Mac. People in one room were within 5 dB of each other
+    /// in every meeting measured.
+    static let quietestSpeaker: Float = 15
+
+    /// The turns without speakers far quieter than the loudest, whose words then go to
+    /// whoever spoke nearest them.
+    static func withoutQuietSpeakers(_ turns: [SpeakerTurn], level: (SpeakerTurn) -> Float?) -> [SpeakerTurn] {
+        let levels = Dictionary(grouping: turns, by: \.speakerId).compactMapValues { speakerTurns -> Float? in
+            let measured = speakerTurns.compactMap(level).sorted()
+            return measured.isEmpty ? nil : measured[measured.count / 2]
+        }
+        guard let loudest = levels.values.max() else { return turns }
+        let quiet = Set(levels.filter { $0.value < loudest - quietestSpeaker }.keys)
+        guard !quiet.isEmpty else { return turns }
+        Log.diarization.notice("Dropped \(quiet.count, privacy: .public) speakers more than \(Int(quietestSpeaker), privacy: .public) dB below the loudest")
+        return turns.filter { !quiet.contains($0.speakerId) }
+    }
+
+    /// The mean power of a turn, in decibels.
+    private static func level(of turn: SpeakerTurn, in samples: [Float]) -> Float? {
+        let start = max(0, Int(turn.start * Double(sampleRate)))
+        let end = min(samples.count, Int(turn.end * Double(sampleRate)))
+        guard end > start else { return nil }
+        return decibels(samples[start..<end])
+    }
+
+    private static func level(of turn: SpeakerTurn, in url: URL) -> Float? {
+        guard let file = try? AVAudioFile(forReading: url) else { return nil }
+        let rate = file.processingFormat.sampleRate
+        let start = AVAudioFramePosition(turn.start * rate)
+        let count = AVAudioFrameCount(min(Double(file.length - start), (turn.end - turn.start) * rate))
+        guard start < file.length, count > 0,
+              let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: count) else { return nil }
+        file.framePosition = start
+        guard (try? file.read(into: buffer, frameCount: count)) != nil, let channel = buffer.floatChannelData?[0] else { return nil }
+        return decibels(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
+    }
+
+    private static func decibels<C: Collection>(_ samples: C) -> Float? where C.Element == Float {
+        guard !samples.isEmpty else { return nil }
+        let power = samples.reduce(Float(0)) { $0 + $1 * $1 } / Float(samples.count)
+        return 10 * log10(power + 1e-12)
     }
 
     private static func turns(from result: DiarizationResult) -> [SpeakerTurn] {

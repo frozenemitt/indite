@@ -161,18 +161,16 @@ final class MeetingImporter {
                 enter("Transcribing \(side)…")
                 let (_, segments) = try await FileTranscriber.transcribe(fileURL: file, vocabulary: settings.vocabularyHints)
 
-                var turns: [SpeakerTurn] = []
-                if DiarizationModelStore.isInstalled {
-                    enter("Separating speakers on \(side)…")
-                    do {
-                        let diarizer = MeetingDiarizer()
-                        try await diarizer.loadModels()
-                        let samples = try await Task.detached { try AudioFileSamples.read(from: file) }.value
-                        turns = try await diarizer.diarizeWholeRecording(samples)
-                    } catch {
-                        lastError = "Speaker separation failed: \(error.localizedDescription)"
-                    }
+                // The meeting's lines are replaced only by lines with speakers. A failed
+                // separation once left a meeting with its plain text and no lines.
+                guard DiarizationModelStore.isInstalled else {
+                    throw DiarizationModelStore.ModelStoreError.notInstalled
                 }
+                enter("Separating speakers on \(side)…")
+                let diarizer = MeetingDiarizer()
+                try await diarizer.loadModels()
+                let samples = try await Task.detached { try AudioFileSamples.read(from: file) }.value
+                let turns = try await diarizer.diarizeWholeRecording(samples)
                 tracks.append((segments, turns))
             }
 
