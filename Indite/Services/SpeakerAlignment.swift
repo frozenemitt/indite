@@ -36,12 +36,18 @@ enum SpeakerAlignment {
     /// A pause no longer starts a new line. Splitting at three seconds of silence cut
     /// one person's train of thought into several lines; a line's scrubber now reaches
     /// the later sentences instead.
-    /// The longest silence kept inside one line, in seconds.
-    static let longestPauseInLine: TimeInterval = 3
-
+    ///
+    /// A word from another track does. On a call the microphone and the call are
+    /// aligned separately, and a line that ran across the other side's words was shown
+    /// whole before them: "Got it." from the call at 0:14 came after a line from the
+    /// microphone that ran from "Mississippi." at 0:13 on to "So, yeah, way out there."
+    /// at 0:16.
+    ///
+    /// - Parameter otherTracks: The runs of every other track of the meeting.
     static func align(
         transcript: [TimedTranscriptSegment],
-        turns: [SpeakerTurn]
+        turns: [SpeakerTurn],
+        otherTracks: [TimedTranscriptSegment] = []
     ) -> [AlignedUtterance] {
 
         let ordered = transcript.sorted { $0.start < $1.start }
@@ -54,18 +60,17 @@ enum SpeakerAlignment {
         guard !turns.isEmpty else { return [] }
 
         let sortedTurns = turns.sorted { $0.start < $1.start }
+        let interruptions = otherTracks.map(\.midpoint).sorted()
         var merged: [AlignedUtterance] = []
 
         for run in ordered {
             let speaker = speakerId(at: run.midpoint, in: sortedTurns)
 
-            // Extend the previous utterance when the speaker has not changed, so the
-            // result reads as speech rather than a list of fragments. A long silence
-            // starts a new one: on a call the other side speaks in it, from its own
-            // track, and a line that spanned it was shown before everything said
-            // there. With the call's echo taken out of the microphone, one meeting's
-            // "Okay"s and questions from 0:02 to 3:31 were a single line at 0:02.
-            if var last = merged.last, last.speakerId == speaker, run.start - last.end <= Self.longestPauseInLine {
+            // Extend the previous utterance when the speaker has not changed and no
+            // other track spoke in between, so the result reads as speech rather than
+            // a list of fragments.
+            if var last = merged.last, last.speakerId == speaker,
+               !Self.contains(interruptions, after: last.end, before: run.start) {
                 last = AlignedUtterance(
                     speakerId: speaker,
                     text: joined(last.text, run.text),
@@ -93,6 +98,18 @@ enum SpeakerAlignment {
                 end: utterance.end
             )
         }
+    }
+
+    /// Whether any of the sorted `times` falls strictly between `start` and `end`.
+    private static func contains(_ times: [TimeInterval], after start: TimeInterval, before end: TimeInterval) -> Bool {
+        guard end > start else { return false }
+        var low = 0
+        var high = times.count
+        while low < high {
+            let middle = (low + high) / 2
+            if times[middle] <= start { low = middle + 1 } else { high = middle }
+        }
+        return low < times.count && times[low] < end
     }
 
     /// Join two runs, putting back a space the transcriber left out.
