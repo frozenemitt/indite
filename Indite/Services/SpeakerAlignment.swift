@@ -37,22 +37,50 @@ enum SpeakerAlignment {
     /// one person's train of thought into several lines; a line's scrubber now reaches
     /// the later sentences instead.
     ///
-    /// A word from another track does. On a call the microphone and the call are
-    /// aligned separately, and a line that ran across the other side's words was shown
-    /// whole before them: "Got it." from the call at 0:14 came after a line from the
-    /// microphone that ran from "Mississippi." at 0:13 on to "So, yeah, way out there."
-    /// at 0:16.
+    /// The other side of a call does, in two passes, because the microphone and the
+    /// call are aligned separately and a line shown whole would come before everything
+    /// the other side said during it:
+    /// 1. A word from another track in the silence between two runs ends the line.
+    ///    "Got it." from the call at 0:14.9 fell between "Mississippi." and "So," on
+    ///    the microphone.
+    /// 2. A line from another track that begins during a line ends that line at the
+    ///    next run. "You know, I've never been." began at 0:27.8, while the call was
+    ///    still talking, so it had no silence to fall in; the call's line now breaks
+    ///    before "That's one." at 0:27.84. Only lines found by the first pass count,
+    ///    so the pieces this pass makes do not cut the other side's lines in turn.
     ///
-    /// - Parameter otherTracks: The runs of every other track of the meeting.
+    /// - Returns: Each track's lines, in the order of `tracks`.
     static func align(
-        transcript: [TimedTranscriptSegment],
+        tracks: [(segments: [TimedTranscriptSegment], turns: [SpeakerTurn])]
+    ) -> [[AlignedUtterance]] {
+        let firstPass = tracks.indices.map { index in
+            let others = tracks.indices.filter { $0 != index }.flatMap { tracks[$0].segments }
+            return lines(of: tracks[index].segments, turns: tracks[index].turns,
+                         interruptions: others.map(\.midpoint).sorted())
+        }
+        return firstPass.indices.map { index in
+            let starts = firstPass.indices.filter { $0 != index }
+                .flatMap { firstPass[$0].compactMap(\.runs.first?.start) }
+                .sorted()
+            return firstPass[index]
+                .flatMap { split($0, at: starts) }
+                .compactMap(utterance)
+        }
+    }
+
+    /// One speaker's consecutive runs.
+    private struct Line {
+        let speakerId: String
+        var runs: [TimedTranscriptSegment]
+    }
+
+    /// A track's runs joined into lines by speaker, ended wherever another track's
+    /// word falls between two of them.
+    private static func lines(
+        of transcript: [TimedTranscriptSegment],
         turns: [SpeakerTurn],
-        otherTracks: [TimedTranscriptSegment] = []
-    ) -> [AlignedUtterance] {
-
-        let ordered = transcript.sorted { $0.start < $1.start }
-        guard !ordered.isEmpty else { return [] }
-
+        interruptions: [TimeInterval]
+    ) -> [Line] {
         // No diarization, no attribution. Returning one "unattributed" utterance made
         // `hasSpeakerAttribution` true, which hid both the hint explaining that
         // speaker separation was unavailable and the error saying why — leaving a
@@ -60,48 +88,43 @@ enum SpeakerAlignment {
         guard !turns.isEmpty else { return [] }
 
         let sortedTurns = turns.sorted { $0.start < $1.start }
-        let interruptions = otherTracks.map(\.midpoint).sorted()
-        var merged: [AlignedUtterance] = []
-
-        for run in ordered {
+        var lines: [Line] = []
+        for run in transcript.sorted(by: { $0.start < $1.start }) {
             let speaker = speakerId(at: run.midpoint, in: sortedTurns)
-
-            // Extend the previous utterance when the speaker has not changed and no
-            // other track spoke in between, so the result reads as speech rather than
-            // a list of fragments.
-            if var last = merged.last, last.speakerId == speaker,
-               !Self.contains(interruptions, after: last.end, before: run.start) {
-                last = AlignedUtterance(
-                    speakerId: speaker,
-                    text: joined(last.text, run.text),
-                    start: last.start,
-                    end: run.end
-                )
-                merged[merged.count - 1] = last
+            if let last = lines.last?.runs.last, lines[lines.count - 1].speakerId == speaker,
+               !contains(interruptions, after: last.end, upTo: run.start) {
+                lines[lines.count - 1].runs.append(run)
             } else {
-                merged.append(AlignedUtterance(
-                    speakerId: speaker,
-                    text: run.text,
-                    start: run.start,
-                    end: run.end
-                ))
+                lines.append(Line(speakerId: speaker, runs: [run]))
             }
         }
-
-        return merged.compactMap { utterance in
-            let trimmed = utterance.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return nil }
-            return AlignedUtterance(
-                speakerId: utterance.speakerId,
-                text: trimmed,
-                start: utterance.start,
-                end: utterance.end
-            )
-        }
+        return lines
     }
 
-    /// Whether any of the sorted `times` falls strictly between `start` and `end`.
-    private static func contains(_ times: [TimeInterval], after start: TimeInterval, before end: TimeInterval) -> Bool {
+    /// A line cut before each run that another track's line began ahead of.
+    private static func split(_ line: Line, at starts: [TimeInterval]) -> [Line] {
+        guard let first = line.runs.first else { return [] }
+        var pieces = [Line(speakerId: line.speakerId, runs: [first])]
+        for run in line.runs.dropFirst() {
+            let previous = pieces[pieces.count - 1].runs[pieces[pieces.count - 1].runs.count - 1]
+            if contains(starts, after: previous.start, upTo: run.start) {
+                pieces.append(Line(speakerId: line.speakerId, runs: [run]))
+            } else {
+                pieces[pieces.count - 1].runs.append(run)
+            }
+        }
+        return pieces
+    }
+
+    private static func utterance(from line: Line) -> AlignedUtterance? {
+        guard let first = line.runs.first, let last = line.runs.last else { return nil }
+        let text = line.runs.reduce("") { joined($0, $1.text) }.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        return AlignedUtterance(speakerId: line.speakerId, text: text, start: first.start, end: last.end)
+    }
+
+    /// Whether any of the sorted `times` falls after `start` and at or before `end`.
+    private static func contains(_ times: [TimeInterval], after start: TimeInterval, upTo end: TimeInterval) -> Bool {
         guard end > start else { return false }
         var low = 0
         var high = times.count
@@ -109,7 +132,7 @@ enum SpeakerAlignment {
             let middle = (low + high) / 2
             if times[middle] <= start { low = middle + 1 } else { high = middle }
         }
-        return low < times.count && times[low] < end
+        return low < times.count && times[low] <= end
     }
 
     /// Join two runs, putting back a space the transcriber left out.
