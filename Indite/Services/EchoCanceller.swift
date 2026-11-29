@@ -7,7 +7,7 @@ import Accelerate
 /// remote line a second time, and its speaker separation counted the echoes as extra
 /// people. Measured on a 95-minute call through a MacBook's speakers: of 661 runs the
 /// recognizer heard on five minutes of the microphone, nearly all were the call; after
-/// this filter it heard 61, all of them the person at the Mac.
+/// this filter it heard 58, nearly all of them the person at the Mac.
 ///
 /// The call arrives as its own channel, the exact sound the speakers played, so the echo
 /// can be predicted from it and subtracted. Two stages:
@@ -16,8 +16,10 @@ import Accelerate
 ///   removed about 14 dB on that call. It is a partitioned-block frequency-domain NLMS
 ///   filter, 256 ms long, which covers the delay and the room's tail.
 /// - A suppressor then quiets each frequency where the predicted echo still outweighs
-///   what is left, which takes the total to about 26 dB. The voice at the Mac lost
-///   nothing measurable where it spoke alone.
+///   what is left, which takes the total to about 29 dB. The voice at the Mac lost
+///   nothing measurable where it spoke alone. Leaning on the prediction twice as hard
+///   (2) let one of the other side's sentences through whole; eight times as hard
+///   began to clip the voice at the Mac.
 ///
 /// With headphones the microphone hears no call, the filter learns nothing, and the
 /// microphone passes through unchanged.
@@ -39,8 +41,8 @@ final class EchoCanceller {
     /// diverged at twice the length.
     private let stepSize: Float = 0.25
     /// How hard the suppressor leans on the predicted echo, and the least it lets through.
-    private let overSubtraction: Float = 2
-    private let suppressionFloor: Float = 0.03
+    private let overSubtraction: Float = 4
+    private let suppressionFloor: Float = 0.01
 
     private let forward: OpaquePointer
     private let inverse: OpaquePointer
