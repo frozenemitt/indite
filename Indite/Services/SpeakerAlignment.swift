@@ -36,6 +36,9 @@ enum SpeakerAlignment {
     /// A pause no longer starts a new line. Splitting at three seconds of silence cut
     /// one person's train of thought into several lines; a line's scrubber now reaches
     /// the later sentences instead.
+    /// The longest silence kept inside one line, in seconds.
+    static let longestPauseInLine: TimeInterval = 3
+
     static func align(
         transcript: [TimedTranscriptSegment],
         turns: [SpeakerTurn]
@@ -57,8 +60,12 @@ enum SpeakerAlignment {
             let speaker = speakerId(at: run.midpoint, in: sortedTurns)
 
             // Extend the previous utterance when the speaker has not changed, so the
-            // result reads as speech rather than a list of fragments.
-            if var last = merged.last, last.speakerId == speaker {
+            // result reads as speech rather than a list of fragments. A long silence
+            // starts a new one: on a call the other side speaks in it, from its own
+            // track, and a line that spanned it was shown before everything said
+            // there. With the call's echo taken out of the microphone, one meeting's
+            // "Okay"s and questions from 0:02 to 3:31 were a single line at 0:02.
+            if var last = merged.last, last.speakerId == speaker, run.start - last.end <= Self.longestPauseInLine {
                 last = AlignedUtterance(
                     speakerId: speaker,
                     text: joined(last.text, run.text),

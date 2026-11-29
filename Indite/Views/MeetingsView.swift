@@ -313,7 +313,7 @@ struct MeetingsView: View {
         return List(selection: $selection) {
             // An import shows where its meeting will appear, and says what it is doing.
             if !importer.jobs.isEmpty {
-                Section("Importing") {
+                Section("In Progress") {
                     ForEach(importer.jobs) { job in
                         VStack(alignment: .leading, spacing: 4) {
                             Text(job.name)
@@ -357,6 +357,15 @@ struct MeetingsView: View {
                             // The whole selection when the row is part of it, as in
                             // Finder; the row alone otherwise.
                             let targets = selection.contains(meeting) ? Array(selection) : [meeting]
+                            // Its recording heard again, with the call taken out of the
+                            // microphone, for a call recorded on loudspeakers.
+                            Button("Transcribe Again") {
+                                Task { await importer.transcribeAgain(meeting, settings: settings, in: modelContext) }
+                            }
+                            .disabled(targets.count > 1 || meeting.audioFileName == nil
+                                      || meeting == recorder.activeMeeting
+                                      || importer.jobs.contains { $0.meetingID == meeting.persistentModelID })
+                            Divider()
                             Button(targets.count > 1 ? "Delete \(targets.count) Meetings" : "Delete", role: .destructive) {
                                 moveToTrash(targets)
                             }

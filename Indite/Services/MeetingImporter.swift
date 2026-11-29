@@ -21,6 +21,8 @@ final class MeetingImporter {
         let id = UUID()
         let name: String
         var phase: String
+        /// The meeting being transcribed again, or nil for an import.
+        var meetingID: PersistentIdentifier?
     }
 
     private(set) var jobs: [Job] = []
@@ -124,6 +126,142 @@ final class MeetingImporter {
             lastError = "\(url.lastPathComponent) could not be imported: \(error.localizedDescription)"
             return nil
         }
+    }
+
+    /// Transcribe a meeting's recording again and replace its transcript and speakers.
+    ///
+    /// For a call recorded on loudspeakers before the echo filter, whose microphone
+    /// track holds every remote line a second time. The recording keeps the microphone
+    /// and the call as two channels; the call is taken out of the microphone as a live
+    /// meeting now does, and each is transcribed and separated into speakers on its
+    /// own. Names given to speakers are lost, since the speakers are found anew.
+    func transcribeAgain(_ meeting: Meeting, settings: AppSettings, in context: ModelContext) async {
+        guard let name = meeting.audioFileName else { return }
+        let recording = MeetingAudioStore.url(forFileNamed: name)
+
+        var job = Job(name: meeting.title, phase: "Transcribing again…", meetingID: meeting.persistentModelID)
+        jobs.append(job)
+        defer { jobs.removeAll { $0.id == job.id } }
+        func enter(_ phase: String) {
+            job.phase = phase
+            if let index = jobs.firstIndex(where: { $0.id == job.id }) { jobs[index] = job }
+        }
+
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        do {
+            let trackFiles = try await Task.detached {
+                try Self.splitTracks(of: recording, into: folder)
+            }.value
+
+            var tracks: [(segments: [TimedTranscriptSegment], turns: [SpeakerTurn])] = []
+            for (index, file) in trackFiles.enumerated() {
+                let side = trackFiles.count > 1 ? (index == 0 ? "the microphone" : "the call") : "the recording"
+                enter("Transcribing \(side)…")
+                let (_, segments) = try await FileTranscriber.transcribe(fileURL: file, vocabulary: settings.vocabularyHints)
+
+                var turns: [SpeakerTurn] = []
+                if DiarizationModelStore.isInstalled {
+                    enter("Separating speakers on \(side)…")
+                    do {
+                        let diarizer = MeetingDiarizer()
+                        try await diarizer.loadModels()
+                        let samples = try await Task.detached { try AudioFileSamples.read(from: file) }.value
+                        turns = try await diarizer.diarizeWholeRecording(samples)
+                    } catch {
+                        lastError = "Speaker separation failed: \(error.localizedDescription)"
+                    }
+                }
+                tracks.append((segments, turns))
+            }
+
+            enter("Saving…")
+            for utterance in meeting.utterances { context.delete(utterance) }
+            for speaker in meeting.speakers { context.delete(speaker) }
+            meeting.utterances = []
+            meeting.speakers = []
+            let text = tracks.flatMap(\.segments)
+                .sorted { $0.start < $1.start }
+                .reduce("") { SpeakerAlignment.joined($0, $1.text) }
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            meeting.rawTranscript = TextProcessor.process(text, replacements: settings.wordReplacements)
+            _ = meeting.applyAttribution(
+                tracks: tracks,
+                vocabulary: settings.vocabularyHints,
+                replacements: settings.wordReplacements,
+                in: context
+            )
+            MeetingWordTimings.save(tracks: tracks.map(\.segments), forRecording: name)
+            context.saveOrLog()
+            Self.log.notice("Transcribed a meeting again: \(meeting.utterances.count, privacy: .public) utterances")
+        } catch {
+            Self.log.error("Could not transcribe a meeting again: \(error, privacy: .public)")
+            lastError = "The meeting could not be transcribed again: \(error.localizedDescription)"
+        }
+    }
+
+    /// The recording as one file per track: the microphone without the call, then the
+    /// call, for a recording of a call; the recording itself otherwise.
+    nonisolated private static func splitTracks(of recording: URL, into folder: URL) throws -> [URL] {
+        let source = try AVAudioFile(forReading: recording)
+        let format = source.processingFormat
+        guard format.channelCount == 2, !format.isInterleaved,
+              let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: format.sampleRate,
+                                       channels: 1, interleaved: false) else { return [recording] }
+
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let urls = [folder.appendingPathComponent("microphone.caf"), folder.appendingPathComponent("call.caf")]
+        let outputs = try urls.map { try AVAudioFile(forWriting: $0, settings: mono.settings) }
+
+        // The filter's output trails its input, so that much is skipped at the start
+        // and made up with silence at the end, to keep the two tracks on one clock.
+        let canceller = EchoCanceller(sampleRate: format.sampleRate)
+        var skip = canceller.latency
+        let chunk: AVAudioFrameCount = 1 << 15
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunk) else { return [recording] }
+
+        func write(_ buffer: AVAudioPCMBuffer, from offset: Int) throws {
+            let frames = Int(buffer.frameLength)
+            for (index, output) in outputs.enumerated() {
+                let start = index == 0 ? offset : 0
+                let count = index == 0 ? frames - offset : frames
+                guard count > 0, let piece = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: AVAudioFrameCount(count)),
+                      let channels = buffer.floatChannelData else { continue }
+                piece.frameLength = AVAudioFrameCount(count)
+                piece.floatChannelData![0].update(from: channels[index] + start, count: count)
+                try output.write(from: piece)
+            }
+        }
+
+        // Read only what is left: a read at the end throws end-of-file (-39) rather
+        // than returning nothing.
+        while source.framePosition < source.length {
+            let remaining = AVAudioFrameCount(source.length - source.framePosition)
+            try source.read(into: buffer, frameCount: min(chunk, remaining))
+            let frames = Int(buffer.frameLength)
+            guard frames > 0, let channels = buffer.floatChannelData else { break }
+            canceller.process(microphone: channels[0], call: channels[1], count: frames)
+            let offset = min(skip, frames)
+            skip -= offset
+            try write(buffer, from: offset)
+        }
+
+        // Flush what the filter still holds, against silence on the call.
+        let tail = canceller.latency
+        if let flush = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(tail)),
+           let channels = flush.floatChannelData {
+            flush.frameLength = AVAudioFrameCount(tail)
+            channels[0].update(repeating: 0, count: tail)
+            channels[1].update(repeating: 0, count: tail)
+            canceller.process(microphone: channels[0], call: channels[1], count: tail)
+            // Only the microphone needs the flushed samples; the call is already whole.
+            guard let piece = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: AVAudioFrameCount(tail)) else { return urls }
+            piece.frameLength = AVAudioFrameCount(tail)
+            piece.floatChannelData![0].update(from: channels[0], count: tail)
+            try outputs[0].write(from: piece)
+        }
+        return urls
     }
 
     /// Write a file's audio into the store as AAC, whatever it came as.

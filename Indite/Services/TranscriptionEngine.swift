@@ -338,6 +338,9 @@ final class TranscriptionEngine {
             // Built the first time the band is wanted, which may be mid-session.
             var spectrumAnalyzer: SpectrumAnalyzer?
             var bufferCount = 0
+            // A meeting that records the call takes it out of the microphone, so a
+            // call on loudspeakers is not transcribed twice.
+            var echoCanceller: EchoCanceller?
 
             for await audioData in audioStream {
                 bufferCount += 1
@@ -349,6 +352,15 @@ final class TranscriptionEngine {
                 let frames = Int(audioData.buffer.frameLength)
                 let sampleRate = audioData.buffer.format.sampleRate
                 signal.withLock { $0?.take(peak: peak, frames: frames, sampleRate: sampleRate, at: .now) }
+
+                // After the level check, which asks whether the microphone works at all,
+                // and before anyone else hears it: the recording, the speaker separation
+                // and the recognizer all get the microphone without the call.
+                if transcribedChannel == 0, audioData.buffer.format.channelCount > 1, !audioData.buffer.format.isInterleaved,
+                   let channels = audioData.buffer.floatChannelData {
+                    if echoCanceller == nil { echoCanceller = EchoCanceller(sampleRate: sampleRate) }
+                    echoCanceller?.process(microphone: channels[0], call: channels[1], count: frames)
+                }
 
                 // Hand the untouched buffer to any second consumer before conversion,
                 // so diarization sees the same audio the transcriber does.
