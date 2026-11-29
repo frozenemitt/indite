@@ -142,6 +142,11 @@ actor MeetingDiarizer {
         config.segmentation.stepRatio = 0.1
         config.embedding.minSegmentDurationSeconds = 0
         config.clustering.threshold = 0.8
+        // Turns may overlap, so a word spoken while two people talk goes to the shorter
+        // turn, usually the person cutting in (`SpeakerAlignment.speakerId`). With one
+        // speaker at a time, a "yeah" said under someone else's sentence was theirs. On
+        // a 95-minute call this moved 249 of 13,743 words on the call's side.
+        config.postProcessing.exclusiveSegments = false
         let manager = OfflineDiarizerManager(config: config)
         manager.initialize(models: models)
         pipeline = Pipeline(manager: manager)
