@@ -215,7 +215,8 @@ extension Meeting {
         // The diarizer numbers each track's speakers from S1, so a second track's ids
         // are marked to keep its people apart from the first's.
         let aligned = tracks.enumerated().flatMap { index, track in
-            SpeakerAlignment.align(transcript: track.segments, turns: track.turns).map { utterance in
+            let others = tracks.enumerated().filter { $0.offset != index }.flatMap(\.element.segments)
+            return SpeakerAlignment.align(transcript: track.segments, turns: track.turns, otherTracks: others).map { utterance in
                 guard index > 0, utterance.speakerId != SpeakerAlignment.unknownSpeaker else { return utterance }
                 return AlignedUtterance(speakerId: "track\(index)-\(utterance.speakerId)", text: utterance.text,
                                         start: utterance.start, end: utterance.end)
