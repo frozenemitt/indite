@@ -61,7 +61,7 @@ final class MeetingImporter {
             // Speakers whenever the models are there, as for a recorded meeting. It
             // used to be a switch to set per file, and a one-voice recording loses
             // nothing by being found to have one voice.
-            var turns: [SpeakerTurn] = []
+            var separation = MeetingDiarizer.Separation()
             if DiarizationModelStore.isInstalled {
                 enter("Separating speakers…")
                 do {
@@ -74,7 +74,7 @@ final class MeetingImporter {
                     let samples = try await Task.detached {
                         try AudioFileSamples.read(from: url)
                     }.value
-                    turns = try await diarizer.diarizeWholeRecording(samples)
+                    separation = try await diarizer.diarizeWholeRecording(samples, words: segments)
                 } catch {
                     // Losing speaker labels should not lose the transcript.
                     lastError = "Speaker separation failed: \(error.localizedDescription)"
@@ -97,7 +97,8 @@ final class MeetingImporter {
             meeting.rawTranscript = TextProcessor.process(text, replacements: settings.wordReplacements)
 
             let attributed = meeting.applyAttribution(
-                tracks: [(segments, turns)],
+                tracks: [SpeakerAlignment.Track(segments: segments, turns: separation.turns,
+                                                labels: separation.labels, levels: separation.levels)],
                 vocabulary: settings.vocabularyHints,
                 replacements: settings.wordReplacements,
                 in: context
@@ -155,7 +156,7 @@ final class MeetingImporter {
                 try Self.splitTracks(of: recording, into: folder)
             }.value
 
-            var tracks: [(segments: [TimedTranscriptSegment], turns: [SpeakerTurn])] = []
+            var tracks: [SpeakerAlignment.Track] = []
             for (index, file) in trackFiles.enumerated() {
                 let side = trackFiles.count > 1 ? (index == 0 ? "the microphone" : "the call") : "the recording"
                 enter("Transcribing \(side)…")
@@ -170,8 +171,9 @@ final class MeetingImporter {
                 let diarizer = MeetingDiarizer()
                 try await diarizer.loadModels()
                 let samples = try await Task.detached { try AudioFileSamples.read(from: file) }.value
-                let turns = try await diarizer.diarizeWholeRecording(samples)
-                tracks.append((segments, turns))
+                let separation = try await diarizer.diarizeWholeRecording(samples, words: segments)
+                tracks.append(SpeakerAlignment.Track(segments: segments, turns: separation.turns,
+                                                     labels: separation.labels, levels: separation.levels))
             }
 
             enter("Saving…")

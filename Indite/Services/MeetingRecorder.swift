@@ -760,6 +760,11 @@ final class MeetingRecorder {
         callSegments.isEmpty ? accumulatedTranscript : Self.merged(collectedSegments + callSegments)
     }
 
+    private static func track(_ segments: [TimedTranscriptSegment], _ separation: MeetingDiarizer.Separation) -> SpeakerAlignment.Track {
+        SpeakerAlignment.Track(segments: segments, turns: separation.turns,
+                               labels: separation.labels, levels: separation.levels)
+    }
+
     /// Runs from both sides in the order they were spoken, as one text.
     private static func merged(_ segments: [TimedTranscriptSegment]) -> String {
         segments
@@ -992,12 +997,12 @@ final class MeetingRecorder {
         reportRecordingFailure()
 
         await drainDiarizerFeed()
-        var turns: [SpeakerTurn] = []
+        var microphone = MeetingDiarizer.Separation()
         if diarizationActive {
             do {
                 let lost = await diarizer.lostSeconds
-                turns = try await diarizer.finish()
-                if lost >= 1, !turns.isEmpty {
+                microphone = try await diarizer.finish(words: collectedSegments)
+                if lost >= 1, !microphone.turns.isEmpty {
                     let gap = "Speaker separation missed \(MeetingExporter.durationLabel(lost)) of audio that could not be written to disk, so speakers after that point may be attributed early."
                     lastError = lastError.map { "\($0)\n\(gap)" } ?? gap
                 }
@@ -1019,10 +1024,10 @@ final class MeetingRecorder {
             replacements: settings.wordReplacements
         )
 
-        var callTurns: [SpeakerTurn] = []
+        var call = MeetingDiarizer.Separation()
         if callDiarizationActive {
             do {
-                callTurns = try await callDiarizer.finish()
+                call = try await callDiarizer.finish(words: callSegments)
             } catch {
                 let separation = "Speaker separation on the call failed: \(error.localizedDescription)"
                 lastError = lastError.map { "\($0)\n\(separation)" } ?? separation
@@ -1032,8 +1037,8 @@ final class MeetingRecorder {
 
         let attributed = meeting.applyAttribution(
             tracks: callSegments.isEmpty
-                ? [(collectedSegments, turns)]
-                : [(collectedSegments, turns), (callSegments, callTurns)],
+                ? [Self.track(collectedSegments, microphone)]
+                : [Self.track(collectedSegments, microphone), Self.track(callSegments, call)],
             vocabulary: settings.vocabularyHints,
             replacements: settings.wordReplacements,
             in: context

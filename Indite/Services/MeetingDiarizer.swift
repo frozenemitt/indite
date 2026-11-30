@@ -74,6 +74,8 @@ actor MeetingDiarizer {
     // MARK: - State
 
     private var pipeline: Pipeline?
+    /// Kept for the voiceprints that settle doubtful words (`SpeakerVotes`).
+    private var models: OfflineDiarizerModels?
     private var recording: AVAudioFile?
 
     /// Total audio handed to this diarizer.
@@ -147,9 +149,14 @@ actor MeetingDiarizer {
         // speaker at a time, a "yeah" said under someone else's sentence was theirs. On
         // a 95-minute call this moved 249 of 13,743 words on the call's side.
         config.postProcessing.exclusiveSegments = false
+        // Stretches no voiceprint claimed are printed again and given to the closest
+        // voice. On a call mixed into one track this cut wrong words from 281 to 263,
+        // and changed nothing on two spliced conversations.
+        config.zeroVoteReembed = .init(enabled: true)
         let manager = OfflineDiarizerManager(config: config)
         manager.initialize(models: models)
         pipeline = Pipeline(manager: manager)
+        self.models = models
     }
 
     /// Add newly captured audio to the recording.
@@ -171,12 +178,24 @@ actor MeetingDiarizer {
         }
     }
 
+    /// Who spoke on a track: the turns, and a speaker and loudness for each word.
+    struct Separation: Sendable {
+        var turns: [SpeakerTurn] = []
+        /// A speaker for each word handed in, in the same order, with the words the
+        /// turns left in doubt settled by voiceprint. Nil without turns.
+        var labels: [String]?
+        /// Each word's loudness against the track's loudest speaker, in decibels.
+        var levels: [Float]?
+    }
+
     /// Separate the speakers over everything recorded, and delete the recording.
     ///
     /// Throws when separation fails or no audio reached it, so the meeting can say why
     /// it has no speakers rather than look as if separation never ran.
-    func finish() async throws -> [SpeakerTurn] {
-        guard let pipeline, recording != nil else { return [] }
+    ///
+    /// - Parameter words: The track's words on the same clock as its audio.
+    func finish(words: [TimedTranscriptSegment]) async throws -> Separation {
+        guard let pipeline, recording != nil else { return Separation() }
         recording = nil  // Closes the file.
         defer { try? FileManager.default.removeItem(at: recordingURL) }
 
@@ -194,35 +213,54 @@ actor MeetingDiarizer {
         } catch OfflineDiarizationError.noSpeechDetected {
             // Audio arrived and none of it was speech: no turns is a result, not a failure.
             Log.diarization.notice("Found no speech in \(Int(self.receivedSeconds), privacy: .public)s")
-            return []
+            return Separation()
         }
-        let turns = Self.withoutQuietSpeakers(Self.turns(from: result)) { turn in
-            Self.level(of: turn, in: recordingURL)
-        }
+        guard let file = try? AVAudioFile(forReading: recordingURL) else { return Separation(turns: Self.turns(from: result)) }
+        let separation = separate(result, words: words) { Self.samples(from: $0, to: $1, in: file) }
         Log.diarization.notice("""
             Separated \(Int(self.receivedSeconds), privacy: .public)s into \
-            \(Set(turns.map(\.speakerId)).count, privacy: .public) speakers in \
+            \(Set(separation.turns.map(\.speakerId)).count, privacy: .public) speakers in \
             \(Date().timeIntervalSince(started), format: .fixed(precision: 1), privacy: .public)s
             """)
-        return turns
+        return separation
     }
 
     /// Diarize a complete recording in one pass, for imported files.
-    func diarizeWholeRecording(_ samples: [Float]) async throws -> [SpeakerTurn] {
-        guard let pipeline else { return [] }
+    func diarizeWholeRecording(_ samples: [Float], words: [TimedTranscriptSegment]) async throws -> Separation {
+        guard let pipeline else { return Separation() }
         // Empty when the file held nothing that could be read, which is not silence.
         guard !samples.isEmpty else { throw SeparationError.noAudio }
         do {
-            return Self.withoutQuietSpeakers(Self.turns(from: try await pipeline.manager.process(audio: samples))) { turn in
-                Self.level(of: turn, in: samples)
-            }
+            let result = try await pipeline.manager.process(audio: samples)
+            return separate(result, words: words) { Self.samples(from: $0, to: $1, in: samples) }
         } catch OfflineDiarizationError.noSpeechDetected {
-            return []
+            return Separation()
         }
+    }
+
+    /// The turns without murmurs, each word's speaker, and each word's loudness.
+    private func separate(
+        _ result: DiarizationResult,
+        words: [TimedTranscriptSegment],
+        read: @escaping (TimeInterval, TimeInterval) -> [Float]
+    ) -> Separation {
+        let (turns, loudest) = Self.withoutQuietSpeakers(Self.turns(from: result)) { turn in
+            Self.decibels(read(turn.start, turn.end))
+        }
+        guard !turns.isEmpty else { return Separation() }
+        let labels = models.map { models in
+            SpeakerVotes(fbankModel: models.fbankModel, embeddingModel: models.embeddingModel, read: read)
+                .labels(for: words, turns: turns)
+        }
+        let levels = loudest.map { loudest in
+            words.map { (Self.decibels(read($0.start, $0.end)) ?? -120) - loudest }
+        }
+        return Separation(turns: turns, labels: labels, levels: levels)
     }
 
     func reset() {
         pipeline = nil
+        models = nil
         // Only the instance that opened the file deletes it, so resetting any other
         // diarizer cannot take a live meeting's audio.
         if recording != nil {
@@ -262,37 +300,39 @@ actor MeetingDiarizer {
     static let quietestSpeaker: Float = 15
 
     /// The turns without speakers far quieter than the loudest, whose words then go to
-    /// whoever spoke nearest them.
-    static func withoutQuietSpeakers(_ turns: [SpeakerTurn], level: (SpeakerTurn) -> Float?) -> [SpeakerTurn] {
+    /// whoever spoke nearest them, and the loudest speaker's median level.
+    static func withoutQuietSpeakers(
+        _ turns: [SpeakerTurn],
+        level: (SpeakerTurn) -> Float?
+    ) -> (turns: [SpeakerTurn], loudest: Float?) {
         let levels = Dictionary(grouping: turns, by: \.speakerId).compactMapValues { speakerTurns -> Float? in
             let measured = speakerTurns.compactMap(level).sorted()
             return measured.isEmpty ? nil : measured[measured.count / 2]
         }
-        guard let loudest = levels.values.max() else { return turns }
+        guard let loudest = levels.values.max() else { return (turns, nil) }
         let quiet = Set(levels.filter { $0.value < loudest - quietestSpeaker }.keys)
-        guard !quiet.isEmpty else { return turns }
+        guard !quiet.isEmpty else { return (turns, loudest) }
         Log.diarization.notice("Dropped \(quiet.count, privacy: .public) speakers more than \(Int(quietestSpeaker), privacy: .public) dB below the loudest")
-        return turns.filter { !quiet.contains($0.speakerId) }
+        return (turns.filter { !quiet.contains($0.speakerId) }, loudest)
     }
 
-    /// The mean power of a turn, in decibels.
-    private static func level(of turn: SpeakerTurn, in samples: [Float]) -> Float? {
-        let start = max(0, Int(turn.start * Double(sampleRate)))
-        let end = min(samples.count, Int(turn.end * Double(sampleRate)))
-        guard end > start else { return nil }
-        return decibels(samples[start..<end])
+    /// The samples between two moments of audio held in memory.
+    private static func samples(from start: TimeInterval, to end: TimeInterval, in samples: [Float]) -> [Float] {
+        let first = max(0, Int(start * Double(sampleRate)))
+        let last = min(samples.count, Int(end * Double(sampleRate)))
+        return last > first ? Array(samples[first..<last]) : []
     }
 
-    private static func level(of turn: SpeakerTurn, in url: URL) -> Float? {
-        guard let file = try? AVAudioFile(forReading: url) else { return nil }
+    /// The samples between two moments of a file.
+    private static func samples(from start: TimeInterval, to end: TimeInterval, in file: AVAudioFile) -> [Float] {
         let rate = file.processingFormat.sampleRate
-        let start = AVAudioFramePosition(turn.start * rate)
-        let count = AVAudioFrameCount(min(Double(file.length - start), (turn.end - turn.start) * rate))
-        guard start < file.length, count > 0,
-              let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: count) else { return nil }
-        file.framePosition = start
-        guard (try? file.read(into: buffer, frameCount: count)) != nil, let channel = buffer.floatChannelData?[0] else { return nil }
-        return decibels(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
+        let first = AVAudioFramePosition(max(0, start) * rate)
+        guard first < file.length else { return [] }
+        let count = AVAudioFrameCount(min(Double(file.length - first), (end - max(0, start)) * rate))
+        guard count > 0, let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: count) else { return [] }
+        file.framePosition = first
+        guard (try? file.read(into: buffer, frameCount: count)) != nil, let channel = buffer.floatChannelData?[0] else { return [] }
+        return Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
     }
 
     private static func decibels<C: Collection>(_ samples: C) -> Float? where C.Element == Float {

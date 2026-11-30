@@ -200,7 +200,7 @@ extension Meeting {
     /// - Returns: Whether any utterance was stored.
     @discardableResult
     func applyAttribution(
-        tracks: [(segments: [TimedTranscriptSegment], turns: [SpeakerTurn])],
+        tracks: [SpeakerAlignment.Track],
         vocabulary: [String],
         replacements: [String: String],
         in context: ModelContext
