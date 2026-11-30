@@ -1,9 +1,7 @@
-**A dictation survives ⌘Tab.** Once the start sound has played, you can switch apps or press other keys while you hold Option, and letting go types what you said. Before, pressing another key threw the dictation away without a sound. Holding Option to click something, with nothing said, still makes no dictation.
+**Calls on loudspeakers.** When a meeting records a call, Indite now takes the call's sound out of your microphone. Before, your microphone heard the other side through your speakers, so every remote line was transcribed twice and the echoes showed up as extra people. Headphones are no longer needed for a clean transcript.
 
-**Settings in plain words.** Every setting now says what it does, and its explanation sits under its name in the same row. "When you stop talking" chooses between typing the words where the cursor is and only copying them. Voice recordings have a section of their own, apart from the list of recent dictations.
+**Who said what, word by word.** Each word is now credited by its voice, not only by when it was said. The first word of a reply no longer stays with the person who spoke before, and a call of three people no longer comes out as eight speakers. Your own short "mm-hmm"s and "okay"s are credited to you instead of left unattributed.
 
-**Vocabulary and replacements in one list.** Settings → Words has two lists, Vocabulary and Snippets, each opened with Edit…. Type a word in the field at the top and press Return to add it. Give it a "Replace with", and Indite writes that instead whenever it hears the word. Each entry has its own delete button, and the list can be searched.
+**A transcript that reads like a script.** A line now ends wherever someone else speaks, so an interjection appears in the middle of the sentence it interrupted, at the moment it was said.
 
-**Microphones in order.** The microphone list is numbered and marks the one in use. Drag a microphone to change which one Indite tries first.
-
-**Your own prompts.** In a prompt's settings, the instructions are what you see first. The AI's role and the word-choice settings sit under Advanced, each with a tooltip, and "Copy to Your Prompts" shows only on the built-in prompts.
+**Transcribe Again and Transcribe a Copy.** Right-click a meeting to run its recording through transcription again with all of the above. Transcribe a Copy does the same into a new meeting and leaves the original, and any speaker names or corrections you made, as they were.
