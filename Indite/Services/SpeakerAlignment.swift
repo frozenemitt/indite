@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// A stretch of speech attributed to one speaker.
 struct AlignedUtterance: Sendable, Equatable {
@@ -50,13 +51,18 @@ enum SpeakerAlignment {
     ///    so the pieces this pass makes do not cut the other side's lines in turn.
     ///
     /// - Returns: Each track's lines, in the order of `tracks`.
-    static func align(
-        tracks: [(segments: [TimedTranscriptSegment], turns: [SpeakerTurn])]
-    ) -> [[AlignedUtterance]] {
-        let firstPass = tracks.indices.map { index in
-            let others = tracks.indices.filter { $0 != index }.flatMap { tracks[$0].segments }
-            return lines(of: tracks[index].segments, turns: tracks[index].turns,
-                         interruptions: others.map(\.midpoint).sorted())
+    static func align(tracks: [Track]) -> [[AlignedUtterance]] {
+        // Only the microphone, the first track, can hear another track: the call plays
+        // through the speakers into it. Run on the call too, it dropped three words that
+        // happened to match the person at the Mac.
+        let heard = tracks.indices.map { index in
+            index == 0 && tracks.count > 1
+                ? withoutEcho(tracks[0], others: tracks.dropFirst().flatMap(\.segments))
+                : tracks[index]
+        }
+        let firstPass = heard.indices.map { index in
+            let others = heard.indices.filter { $0 != index }.flatMap { heard[$0].segments }
+            return lines(of: heard[index], interruptions: others.map(\.midpoint).sorted())
         }
         return firstPass.indices.map { index in
             let starts = firstPass.indices.filter { $0 != index }
@@ -68,6 +74,55 @@ enum SpeakerAlignment {
         }
     }
 
+    /// One recording's words and who spoke them.
+    struct Track {
+        var segments: [TimedTranscriptSegment]
+        var turns: [SpeakerTurn]
+        /// A speaker for each of `segments`, settled by voiceprint where the turns were
+        /// in doubt (`SpeakerVotes`). Without it, each word goes to the turn under it.
+        var labels: [String]? = nil
+        /// Each word's loudness against the track's loudest speaker, in decibels.
+        var levels: [Float]? = nil
+    }
+
+    /// How far below a track's loudest speaker a word must be to be taken for another
+    /// track's echo, and how close in time that track must say the same word.
+    ///
+    /// On a 95-minute call on loudspeakers, 23 microphone words were quieter than −20 dB
+    /// and matched a word the call said within 1.5 s; every one was a faint copy of the
+    /// call ("go back to" at 52:38, under "I go back to the agenda").
+    static let echoLevel: Float = -20
+    static let echoWindow: TimeInterval = 1.5
+
+    /// The track without words that are another track's echo.
+    private static func withoutEcho(_ track: Track, others: [TimedTranscriptSegment]) -> Track {
+        guard let levels = track.levels, levels.count == track.segments.count, !others.isEmpty else { return track }
+        let spoken = others.sorted { $0.start < $1.start }
+        let starts = spoken.map(\.start)
+        func plain(_ text: String) -> String { text.lowercased().filter { $0.isLetter || $0.isNumber || $0 == "'" } }
+        let keep = track.segments.indices.filter { index in
+            guard levels[index] < echoLevel else { return true }
+            let word = track.segments[index]
+            let text = plain(word.text)
+            var low = 0, high = starts.count
+            while low < high {
+                let middle = (low + high) / 2
+                if starts[middle] < word.start - echoWindow { low = middle + 1 } else { high = middle }
+            }
+            var other = low
+            while other < spoken.count, spoken[other].start <= word.start + echoWindow {
+                if plain(spoken[other].text) == text { return false }
+                other += 1
+            }
+            return true
+        }
+        guard keep.count < track.segments.count else { return track }
+        Log.meetings.notice("Dropped \(track.segments.count - keep.count, privacy: .public) words as another track's echo")
+        return Track(segments: keep.map { track.segments[$0] }, turns: track.turns,
+                     labels: track.labels.map { labels in keep.map { labels[$0] } },
+                     levels: keep.map { levels[$0] })
+    }
+
     /// One speaker's consecutive runs.
     private struct Line {
         let speakerId: String
@@ -76,11 +131,12 @@ enum SpeakerAlignment {
 
     /// A track's runs joined into lines by speaker, ended wherever another track's
     /// word falls between two of them.
-    private static func lines(
-        of transcript: [TimedTranscriptSegment],
-        turns: [SpeakerTurn],
-        interruptions: [TimeInterval]
-    ) -> [Line] {
+    ///
+    /// A track with one speaker gives them every word. The microphone of a call is the
+    /// person at the Mac, and their short "mm-hmm"s, which the turns miss, were left
+    /// unattributed: 123 words of one call.
+    private static func lines(of track: Track, interruptions: [TimeInterval]) -> [Line] {
+        let turns = track.turns
         // No diarization, no attribution. Returning one "unattributed" utterance made
         // `hasSpeakerAttribution` true, which hid both the hint explaining that
         // speaker separation was unavailable and the error saying why — leaving a
@@ -88,9 +144,13 @@ enum SpeakerAlignment {
         guard !turns.isEmpty else { return [] }
 
         let sortedTurns = turns.sorted { $0.start < $1.start }
+        let speakers = Set(turns.map(\.speakerId))
+        let labels = track.labels.flatMap { $0.count == track.segments.count ? $0 : nil }
         var lines: [Line] = []
-        for run in transcript.sorted(by: { $0.start < $1.start }) {
-            let speaker = speakerId(at: run.midpoint, in: sortedTurns)
+        for index in track.segments.indices.sorted(by: { track.segments[$0].start < track.segments[$1].start }) {
+            let run = track.segments[index]
+            let speaker = speakers.count == 1 ? speakers.first!
+                : labels?[index] ?? speakerId(at: run.midpoint, in: sortedTurns)
             if let last = lines.last?.runs.last, lines[lines.count - 1].speakerId == speaker,
                !contains(interruptions, after: last.end, upTo: run.start) {
                 lines[lines.count - 1].runs.append(run)
@@ -158,7 +218,7 @@ enum SpeakerAlignment {
     /// within `nearestTurnReach`: the diarizer drops stretches it considers silence, and
     /// a word landing in one of those gaps still belongs to whoever was talking around
     /// it. Further away than that, the word is left unattributed.
-    private static func speakerId(at time: TimeInterval, in turns: [SpeakerTurn]) -> String {
+    static func speakerId(at time: TimeInterval, in turns: [SpeakerTurn]) -> String {
         let covering = turns.filter { $0.covers(time) }
         if let shortest = covering.min(by: { $0.end - $0.start < $1.end - $1.start }) {
             return shortest.speakerId

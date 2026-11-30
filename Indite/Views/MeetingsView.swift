@@ -365,6 +365,14 @@ struct MeetingsView: View {
                             .disabled(targets.count > 1 || meeting.audioFileName == nil
                                       || meeting == recorder.activeMeeting
                                       || importer.jobs.contains { $0.meetingID == meeting.persistentModelID })
+                            // The same into a new meeting, leaving this one and its
+                            // corrections as they are.
+                            Button("Transcribe a Copy") {
+                                Task { await importer.transcribeAgain(meeting, asCopy: true, settings: settings, in: modelContext) }
+                            }
+                            .disabled(targets.count > 1 || meeting.audioFileName == nil
+                                      || meeting == recorder.activeMeeting
+                                      || importer.jobs.contains { $0.meetingID == meeting.persistentModelID })
                             Divider()
                             Button(targets.count > 1 ? "Delete \(targets.count) Meetings" : "Delete", role: .destructive) {
                                 moveToTrash(targets)

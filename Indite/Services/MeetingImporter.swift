@@ -61,7 +61,7 @@ final class MeetingImporter {
             // Speakers whenever the models are there, as for a recorded meeting. It
             // used to be a switch to set per file, and a one-voice recording loses
             // nothing by being found to have one voice.
-            var turns: [SpeakerTurn] = []
+            var separation = MeetingDiarizer.Separation()
             if DiarizationModelStore.isInstalled {
                 enter("Separating speakers…")
                 do {
@@ -74,7 +74,7 @@ final class MeetingImporter {
                     let samples = try await Task.detached {
                         try AudioFileSamples.read(from: url)
                     }.value
-                    turns = try await diarizer.diarizeWholeRecording(samples)
+                    separation = try await diarizer.diarizeWholeRecording(samples, words: segments)
                 } catch {
                     // Losing speaker labels should not lose the transcript.
                     lastError = "Speaker separation failed: \(error.localizedDescription)"
@@ -97,7 +97,8 @@ final class MeetingImporter {
             meeting.rawTranscript = TextProcessor.process(text, replacements: settings.wordReplacements)
 
             let attributed = meeting.applyAttribution(
-                tracks: [(segments, turns)],
+                tracks: [SpeakerAlignment.Track(segments: segments, turns: separation.turns,
+                                                labels: separation.labels, levels: separation.levels)],
                 vocabulary: settings.vocabularyHints,
                 replacements: settings.wordReplacements,
                 in: context
@@ -135,7 +136,11 @@ final class MeetingImporter {
     /// and the call as two channels; the call is taken out of the microphone as a live
     /// meeting now does, and each is transcribed and separated into speakers on its
     /// own. Names given to speakers are lost, since the speakers are found anew.
-    func transcribeAgain(_ meeting: Meeting, settings: AppSettings, in context: ModelContext) async {
+    ///
+    /// - Parameter asCopy: Leave the meeting as it is and save the result as a new
+    ///   meeting with a copy of the recording, so corrections made by hand survive to
+    ///   compare against.
+    func transcribeAgain(_ meeting: Meeting, asCopy: Bool = false, settings: AppSettings, in context: ModelContext) async {
         guard let name = meeting.audioFileName else { return }
         let recording = MeetingAudioStore.url(forFileNamed: name)
 
@@ -155,7 +160,7 @@ final class MeetingImporter {
                 try Self.splitTracks(of: recording, into: folder)
             }.value
 
-            var tracks: [(segments: [TimedTranscriptSegment], turns: [SpeakerTurn])] = []
+            var tracks: [SpeakerAlignment.Track] = []
             for (index, file) in trackFiles.enumerated() {
                 let side = trackFiles.count > 1 ? (index == 0 ? "the microphone" : "the call") : "the recording"
                 enter("Transcribing \(side)…")
@@ -170,11 +175,14 @@ final class MeetingImporter {
                 let diarizer = MeetingDiarizer()
                 try await diarizer.loadModels()
                 let samples = try await Task.detached { try AudioFileSamples.read(from: file) }.value
-                let turns = try await diarizer.diarizeWholeRecording(samples)
-                tracks.append((segments, turns))
+                let separation = try await diarizer.diarizeWholeRecording(samples, words: segments)
+                tracks.append(SpeakerAlignment.Track(segments: segments, turns: separation.turns,
+                                                     labels: separation.labels, levels: separation.levels))
             }
 
             enter("Saving…")
+            let meeting = asCopy ? try Self.copy(of: meeting, in: context) : meeting
+            let name = meeting.audioFileName ?? name
             for utterance in meeting.utterances { context.delete(utterance) }
             for speaker in meeting.speakers { context.delete(speaker) }
             meeting.utterances = []
@@ -197,6 +205,21 @@ final class MeetingImporter {
             Self.log.error("Could not transcribe a meeting again: \(error, privacy: .public)")
             lastError = "The meeting could not be transcribed again: \(error.localizedDescription)"
         }
+    }
+
+    /// A new meeting with the same title, times and a recording of its own.
+    private static func copy(of meeting: Meeting, in context: ModelContext) throws -> Meeting {
+        let copy = Meeting(title: "\(meeting.title) (copy)", startedAt: meeting.startedAt)
+        copy.endedAt = meeting.endedAt
+        copy.recordedDuration = meeting.recordedDuration
+        if let source = meeting.audioFileName {
+            let name = "\(UUID().uuidString).m4a"
+            try FileManager.default.copyItem(at: MeetingAudioStore.url(forFileNamed: source),
+                                             to: MeetingAudioStore.url(forFileNamed: name))
+            copy.audioFileName = name
+        }
+        context.insert(copy)
+        return copy
     }
 
     /// The recording as one file per track: the microphone without the call, then the
