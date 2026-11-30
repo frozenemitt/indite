@@ -52,8 +52,13 @@ enum SpeakerAlignment {
     ///
     /// - Returns: Each track's lines, in the order of `tracks`.
     static func align(tracks: [Track]) -> [[AlignedUtterance]] {
+        // Only the microphone, the first track, can hear another track: the call plays
+        // through the speakers into it. Run on the call too, it dropped three words that
+        // happened to match the person at the Mac.
         let heard = tracks.indices.map { index in
-            withoutEcho(tracks[index], others: tracks.indices.filter { $0 != index }.flatMap { tracks[$0].segments })
+            index == 0 && tracks.count > 1
+                ? withoutEcho(tracks[0], others: tracks.dropFirst().flatMap(\.segments))
+                : tracks[index]
         }
         let firstPass = heard.indices.map { index in
             let others = heard.indices.filter { $0 != index }.flatMap { heard[$0].segments }

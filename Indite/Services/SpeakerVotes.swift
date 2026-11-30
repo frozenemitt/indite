@@ -34,9 +34,10 @@ struct SpeakerVotes {
     static let turnBonus: Float = 0.05
     /// What a change of speaker between two words costs.
     static let switchCost: Float = 0.1
-    /// Voices closer than this are one person. On one call, different people measured
-    /// −0.05 to 0.22, and one person split in two measured 0.88.
-    static let sameVoice: Float = 0.7
+    /// Voices closer than this are one person. Different people measured 0.02 to 0.19
+    /// across five recordings; one person split in two measured 0.50 (the person at the
+    /// Mac, whose "mm-hmm"s were filed as a second voice) and 0.88.
+    static let sameVoice: Float = 0.35
     /// Words a speaker needs, alone in their turn, to have a voice of their own.
     static let wordsForVoice = 20
 
