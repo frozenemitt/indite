@@ -2,24 +2,26 @@ import CoreML
 import FluidAudio
 import os
 
-/// Settles the words the speaker turns leave in doubt by comparing voiceprints.
+/// Decides who said each word from its voiceprint, using the speaker turns as a hint.
 ///
-/// The turns say who was talking when, and a word goes to the turn under it. Two kinds
-/// of word were credited wrongly that way:
-/// - A word under two people's turns at once. The shorter turn won, which is right for
-///   a "yeah" cut in under someone's sentence and wrong when the short turn is a
-///   spurious flicker laid over the person really talking ("into the" at 11:45 of a
-///   test call went to someone who said nothing).
-/// - The words either side of a handover. The turns change a word or two away from
-///   where the voice does, so the first word of a reply stayed with the person before.
+/// The turns say who was talking when, and a word used to go to the turn under it. The
+/// turns change hands a word or two away from where the voice does, so the first word
+/// of a reply stayed with the person before ("Yeah, ‖ you don't have any choice"), and
+/// short spurious turns laid over the person talking took words from them.
 ///
-/// For each such word, a voiceprint of its own audio is compared with each candidate's
-/// average voiceprint, and the closer one takes it. Measured on three benchmarks with
-/// known speakers (a call's two channels mixed into one, and two conversations spliced
-/// from stretches of one voice): words wrong fell from 229, 38 and 21 with one speaker
-/// at a time to 176, 31 and 11; near handovers, from 199, 21 and 17 to 158, 13 and 9.
-/// Moving handovers onto the nearest pause instead made all three worse, and so did
-/// asking the on-device language model.
+/// Every word gets a voiceprint of its own audio. Each speaker's voice is the average
+/// print of the words only their turns cover, and two voices that are nearly the same
+/// are one person. Then the most likely sequence of speakers is decoded over all the
+/// words: each word scores its similarity to each voice, plus a little for the speaker
+/// whose turn it falls in, and each change of speaker costs a little. This is the
+/// resegmentation step of diarization systems such as VBx, done per word.
+///
+/// Measured on four conversations with known speakers (a call's two channels mixed into
+/// one, and three spliced from stretches of one voice, the last built after the
+/// settings were chosen): words wrong fell from 229, 38, 21 and 38 with one speaker at
+/// a time to 121, 20, 9 and 22, about half. Voting only on doubtful words reached 176,
+/// 31, 11 and 21. Moving handovers onto pauses, asking the on-device language model,
+/// NVIDIA's Sortformer and LS-EEND did no better or worse.
 ///
 /// The voiceprint is computed as FluidAudio's own re-embedding does: the span repeated
 /// to fill the model's 10-second window, its filterbank, then the embedding model with
@@ -28,12 +30,15 @@ struct SpeakerVotes {
 
     /// Audio either side of a word, so a short word carries enough voice to judge.
     static let padding: TimeInterval = 0.15
-    /// How much closer one voice must be before a word at a handover changes hands.
-    /// A word under two turns needs no margin: one of them has to have it.
-    static let handoverMargin: Float = 0.1
-    /// Turns long enough, and alone enough, to stand for a voice.
-    static let centroidTurnSeconds: TimeInterval = 2
-    static let centroidTurnsPerSpeaker = 40
+    /// What being inside a speaker's turn adds to a word's score for them.
+    static let turnBonus: Float = 0.05
+    /// What a change of speaker between two words costs.
+    static let switchCost: Float = 0.1
+    /// Voices closer than this are one person. On one call, different people measured
+    /// −0.05 to 0.22, and one person split in two measured 0.88.
+    static let sameVoice: Float = 0.7
+    /// Words a speaker needs, alone in their turn, to have a voice of their own.
+    static let wordsForVoice = 20
 
     let fbankModel: MLModel
     let embeddingModel: MLModel
@@ -45,83 +50,92 @@ struct SpeakerVotes {
     /// A speaker for each of `words`, in the order given.
     func labels(for words: [TimedTranscriptSegment], turns: [SpeakerTurn]) -> [String] {
         let sorted = turns.sorted { $0.start < $1.start }
-        var labels = words.map { SpeakerAlignment.speakerId(at: $0.midpoint, in: sorted) }
-        guard words.count > 1, Set(turns.map(\.speakerId)).count > 1 else { return labels }
+        let byTurn = words.map { SpeakerAlignment.speakerId(at: $0.midpoint, in: sorted) }
+        guard words.count > 1, Set(turns.map(\.speakerId)).count > 1 else { return byTurn }
 
         do {
             let started = Date()
-            let centroids = try voices(of: turns)
-            var embedded: [Int: [Float]] = [:]
-            func print(_ index: Int) throws -> [Float]? {
-                if let known = embedded[index] { return known }
-                let word = words[index]
-                let found = try embedding(from: word.start - Self.padding, to: word.end + Self.padding)
-                embedded[index] = found
-                return found
-            }
+            let prints = try words.map { try embedding(from: $0.start - Self.padding, to: $0.end + Self.padding) }
 
-            // Words under two people's turns go to the closer voice.
-            var overlapped = 0
-            for index in words.indices {
-                let time = words[index].midpoint
-                let candidates = Set(turns.filter { $0.covers(time) }.map(\.speakerId)).filter { centroids[$0] != nil }
-                guard candidates.count > 1, let voice = try print(index) else { continue }
-                labels[index] = candidates.max { similarity(voice, centroids[$0]!) < similarity(voice, centroids[$1]!) }!
-                overlapped += 1
+            // Each speaker's voice, from the words only their turns cover.
+            var sums: [String: (sum: [Float], count: Int)] = [:]
+            for (index, word) in words.enumerated() {
+                let covering = Set(turns.filter { $0.covers(word.midpoint) }.map(\.speakerId))
+                guard covering.count == 1, let speaker = covering.first, let print = prints[index] else { continue }
+                let entry = sums[speaker]
+                sums[speaker] = (entry.map { zip($0.sum, print).map { $0 + $1 } } ?? print, (entry?.count ?? 0) + 1)
             }
+            let ranked = sums.filter { $0.value.count >= Self.wordsForVoice }.sorted { $0.value.count > $1.value.count }
 
-            // The two words either side of each handover go to the clearly closer voice.
-            let settled = labels
-            var moved = 0
-            for index in 0..<(words.count - 1) {
-                let before = settled[index], after = settled[index + 1]
-                guard before != after, let first = centroids[before], let second = centroids[after] else { continue }
-                for neighbour in max(0, index - 1)...min(words.count - 1, index + 2) {
-                    guard let voice = try print(neighbour) else { continue }
-                    let toFirst = similarity(voice, first), toSecond = similarity(voice, second)
-                    guard abs(toFirst - toSecond) >= Self.handoverMargin else { continue }
-                    let winner = toFirst > toSecond ? before : after
-                    if labels[neighbour] != winner { moved += 1 }
-                    labels[neighbour] = winner
+            // Nearly the same voice is the same person: the smaller folds into the larger.
+            var voices: [(id: String, print: [Float])] = []
+            var sameAs: [String: String] = [:]
+            for (speaker, entry) in ranked {
+                let voice = Self.normalized(entry.sum)
+                if let match = voices.first(where: { similarity(voice, $0.print) > Self.sameVoice }) {
+                    sameAs[speaker] = match.id
+                } else {
+                    voices.append((speaker, voice))
+                    sameAs[speaker] = speaker
                 }
             }
+            guard let only = voices.first else { return byTurn }
+            guard voices.count > 1 else { return words.map { _ in only.id } }
+            let hinted = byTurn.map { sameAs[$0] }
+
+            // The best sequence of speakers over all the words (Viterbi).
+            let count = voices.count
+            func score(_ index: Int, _ voice: Int) -> Float {
+                let print = prints[index].map { similarity($0, voices[voice].print) } ?? 0
+                return print + (hinted[index] == voices[voice].id ? Self.turnBonus : 0)
+            }
+            var best = (0..<count).map { score(0, $0) }
+            var from = [[Int]](repeating: [Int](repeating: 0, count: count), count: words.count)
+            for index in 1..<words.count {
+                var next = [Float](repeating: 0, count: count)
+                for voice in 0..<count {
+                    var choice = 0
+                    var top = -Float.infinity
+                    for previous in 0..<count {
+                        let total = best[previous] - (previous == voice ? 0 : Self.switchCost)
+                        if total > top { top = total; choice = previous }
+                    }
+                    from[index][voice] = choice
+                    next[voice] = top + score(index, voice)
+                }
+                best = next
+            }
+            var voice = best.indices.max { best[$0] < best[$1] }!
+            var path = [Int](repeating: 0, count: words.count)
+            for index in stride(from: words.count - 1, through: 0, by: -1) {
+                path[index] = voice
+                voice = from[index][voice]
+            }
+            let labels = path.map { voices[$0].id }
+            let changed = zip(labels, byTurn).filter { $0 != $1 }.count
             Self.log.notice("""
-                Voiceprints settled \(overlapped, privacy: .public) overlapped words and moved \
-                \(moved, privacy: .public) at handovers, from \(embedded.count, privacy: .public) prints in \
-                \(Date().timeIntervalSince(started), format: .fixed(precision: 1), privacy: .public)s
+                Voiceprints: \(voices.count, privacy: .public) voices from \(ranked.count, privacy: .public) \
+                clusters; \(changed, privacy: .public) of \(words.count, privacy: .public) words differ from the \
+                turns; \(Date().timeIntervalSince(started), format: .fixed(precision: 1), privacy: .public)s
                 """)
+            return labels
         } catch {
             // The turns alone are what every meeting had before; a failed print costs
             // the refinement, not the speakers.
             Self.log.error("Voiceprints failed, keeping the turns' speakers: \(error, privacy: .public)")
-            return words.map { SpeakerAlignment.speakerId(at: $0.midpoint, in: sorted) }
+            return byTurn
         }
-        return labels
-    }
-
-    /// Each speaker's average voiceprint, from their long turns that nobody else
-    /// talks over, spread across the meeting.
-    private func voices(of turns: [SpeakerTurn]) throws -> [String: [Float]] {
-        var voices: [String: [Float]] = [:]
-        for speaker in Set(turns.map(\.speakerId)) {
-            let alone = turns.filter { turn in
-                turn.speakerId == speaker && turn.end - turn.start >= Self.centroidTurnSeconds
-                    && !turns.contains { $0.speakerId != speaker && $0.start < turn.end && $0.end > turn.start }
-            }
-            guard !alone.isEmpty else { continue }
-            let step = max(1, alone.count / Self.centroidTurnsPerSpeaker)
-            var sum: [Float]?
-            for turn in stride(from: 0, to: alone.count, by: step).prefix(Self.centroidTurnsPerSpeaker).map({ alone[$0] }) {
-                guard let voice = try embedding(from: turn.start, to: min(turn.end, turn.start + 8)) else { continue }
-                sum = sum.map { zip($0, voice).map { $0 + $1 } } ?? voice
-            }
-            if let sum { voices[speaker] = Self.normalized(sum) }
-        }
-        return voices
     }
 
     /// A unit-length voiceprint of the audio between two moments, or nil for none.
+    ///
+    /// In its own autorelease pool: each prediction allocates Neural Engine buffers,
+    /// and 42,000 in one loop ran out of memory ("Failed to allocate E5 buffer").
     private func embedding(from start: TimeInterval, to end: TimeInterval) throws -> [Float]? {
+        try autoreleasepool { try voiceprint(from: start, to: end) }
+    }
+
+    private func voiceprint(from start: TimeInterval, to end: TimeInterval) throws -> [Float]? {
         let span = read(max(0, start), end)
         guard !span.isEmpty else { return nil }
 
@@ -145,6 +159,7 @@ struct SpeakerVotes {
         ]))
         guard let vector = output.featureValue(for: "embedding")?.multiArrayValue else { return nil }
         let values = Array(UnsafeBufferPointer(start: vector.dataPointer.assumingMemoryBound(to: Float.self), count: vector.count))
+        guard values.allSatisfy(\.isFinite) else { return nil }
         return Self.normalized(values)
     }
 
