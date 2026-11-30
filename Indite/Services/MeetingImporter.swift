@@ -136,7 +136,11 @@ final class MeetingImporter {
     /// and the call as two channels; the call is taken out of the microphone as a live
     /// meeting now does, and each is transcribed and separated into speakers on its
     /// own. Names given to speakers are lost, since the speakers are found anew.
-    func transcribeAgain(_ meeting: Meeting, settings: AppSettings, in context: ModelContext) async {
+    ///
+    /// - Parameter asCopy: Leave the meeting as it is and save the result as a new
+    ///   meeting with a copy of the recording, so corrections made by hand survive to
+    ///   compare against.
+    func transcribeAgain(_ meeting: Meeting, asCopy: Bool = false, settings: AppSettings, in context: ModelContext) async {
         guard let name = meeting.audioFileName else { return }
         let recording = MeetingAudioStore.url(forFileNamed: name)
 
@@ -177,6 +181,8 @@ final class MeetingImporter {
             }
 
             enter("Saving…")
+            let meeting = asCopy ? try Self.copy(of: meeting, in: context) : meeting
+            let name = meeting.audioFileName ?? name
             for utterance in meeting.utterances { context.delete(utterance) }
             for speaker in meeting.speakers { context.delete(speaker) }
             meeting.utterances = []
@@ -199,6 +205,21 @@ final class MeetingImporter {
             Self.log.error("Could not transcribe a meeting again: \(error, privacy: .public)")
             lastError = "The meeting could not be transcribed again: \(error.localizedDescription)"
         }
+    }
+
+    /// A new meeting with the same title, times and a recording of its own.
+    private static func copy(of meeting: Meeting, in context: ModelContext) throws -> Meeting {
+        let copy = Meeting(title: "\(meeting.title) (copy)", startedAt: meeting.startedAt)
+        copy.endedAt = meeting.endedAt
+        copy.recordedDuration = meeting.recordedDuration
+        if let source = meeting.audioFileName {
+            let name = "\(UUID().uuidString).m4a"
+            try FileManager.default.copyItem(at: MeetingAudioStore.url(forFileNamed: source),
+                                             to: MeetingAudioStore.url(forFileNamed: name))
+            copy.audioFileName = name
+        }
+        context.insert(copy)
+        return copy
     }
 
     /// The recording as one file per track: the microphone without the call, then the
